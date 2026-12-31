@@ -1,0 +1,538 @@
+package com.example.ttaccountmanager
+
+import android.app.Application
+import android.content.ContentResolver
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.room.*
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.util.concurrent.TimeUnit
+import kotlin.random.Random
+
+// --- ENUMS & ENTITIES ---
+enum class EmailStatus { AVAILABLE, USED, FAILED }
+enum class NameType { FIRST, LAST }
+enum class AccountStatus { DRAFT, VERIFIED, REGISTERED, FAILED }
+
+@Entity(tableName = "emails", indices = [Index(value = ["address"], unique = true)])
+data class EmailEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val address: String,
+    val status: EmailStatus = EmailStatus.AVAILABLE,
+    val lastError: String? = null,
+    val importedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "names", indices = [Index(value = ["value", "type"], unique = true)])
+data class NameEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val value: String,
+    val type: NameType,
+    val usageCount: Int = 0
+)
+
+@Entity(tableName = "usernames", indices = [Index(value = ["username"], unique = true)])
+data class UsernameEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val username: String,
+    val isUsed: Boolean = false
+)
+
+@Entity(tableName = "accounts", indices = [Index(value = ["email"], unique = true)])
+data class AccountEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val email: String,
+    val verificationCode: String?,
+    val age: Int,
+    val firstName: String,
+    val lastName: String,
+    val username: String,
+    val status: AccountStatus = AccountStatus.REGISTERED,
+    val notes: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "activity_logs")
+data class ActivityLogEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val message: String,
+    val isError: Boolean = false,
+    val timestamp: Long = System.currentTimeMillis()
+)
+
+// --- DAOs ---
+@Dao
+interface EmailDao {
+    @Query("SELECT * FROM emails ORDER BY id DESC") fun observeAll(): Flow<List<EmailEntity>>
+    @Query("SELECT * FROM emails WHERE status = :status ORDER BY id ASC LIMIT 1") suspend fun getFirstByStatus(status: EmailStatus = EmailStatus.AVAILABLE): EmailEntity?
+    @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertAll(emails: List<EmailEntity>): List<Long>
+    @Query("UPDATE emails SET status = :status, lastError = :error WHERE address = :address") suspend fun updateStatus(address: String, status: EmailStatus, error: String? = null)
+}
+
+@Dao
+interface NameDao {
+    @Query("SELECT * FROM names WHERE type = :type ORDER BY usageCount ASC, RANDOM() LIMIT 1") suspend fun pickLeastUsed(type: NameType): NameEntity?
+    @Query("SELECT COUNT(*) FROM names WHERE type = :type") fun observeCount(type: NameType): Flow<Int>
+    @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertAll(names: List<NameEntity>): List<Long>
+    @Query("UPDATE names SET usageCount = usageCount + 1 WHERE id = :id") suspend fun incrementUsage(id: Long)
+}
+
+@Dao
+interface UsernameDao {
+    @Query("SELECT * FROM usernames ORDER BY isUsed ASC, id DESC") fun observeAll(): Flow<List<UsernameEntity>>
+    @Query("SELECT * FROM usernames WHERE isUsed = 0 ORDER BY id ASC LIMIT 1") suspend fun pickAvailable(): UsernameEntity?
+    @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertAll(usernames: List<UsernameEntity>): List<Long>
+    @Query("UPDATE usernames SET isUsed = :used WHERE username = :username") suspend fun markUsed(username: String, used: Boolean = true)
+}
+
+@Dao
+interface AccountDao {
+    @Query("SELECT * FROM accounts ORDER BY createdAt DESC") fun observeAll(): Flow<List<AccountEntity>>
+    @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insert(account: AccountEntity): Long
+    @Delete suspend fun delete(account: AccountEntity)
+}
+
+@Dao
+interface ActivityLogDao {
+    @Query("SELECT * FROM activity_logs ORDER BY timestamp DESC LIMIT 100") fun observeRecent(): Flow<List<ActivityLogEntity>>
+    @Insert suspend fun insert(log: ActivityLogEntity)
+}
+
+// --- DATABASE ---
+@Database(
+    entities = [EmailEntity::class, NameEntity::class, UsernameEntity::class, AccountEntity::class, ActivityLogEntity::class],
+    version = 1,
+    exportSchema = false
+)
+abstract class AppDatabase : RoomDatabase() {
+    abstract fun emailDao(): EmailDao
+    abstract fun nameDao(): NameDao
+    abstract fun usernameDao(): UsernameDao
+    abstract fun accountDao(): AccountDao
+    abstract fun activityLogDao(): ActivityLogDao
+
+    companion object {
+        @Volatile private var INSTANCE: AppDatabase? = null
+        fun getInstance(context: Context): AppDatabase =
+            INSTANCE ?: synchronized(this) {
+                Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, "tt_account_manager.db")
+                    .build().also { INSTANCE = it }
+            }
+    }
+}
+
+// --- SECURE STORAGE ---
+class SecureCredentialStore(context: Context) {
+    private val masterKey = MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
+    private val prefs = EncryptedSharedPreferences.create(
+        context, "secure_oauth_tokens", masterKey,
+        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+    )
+    fun saveAccessToken(token: String) = prefs.edit().putString("ms_graph_access_token", token).apply()
+    fun getAccessToken(): String? = prefs.getString("ms_graph_access_token", null)
+    fun saveTempVerificationCode(code: String) = prefs.edit().putString("temp_verification_code", code).apply()
+    fun clearSessionTokens() = prefs.edit().remove("temp_verification_code").apply()
+}
+
+// --- EMAIL VERIFICATION (OFFICIAL MICROSOFT GRAPH) ---
+class EmailVerificationService {
+    private val client = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS).build()
+    private val codeRegex = Regex("""\b(\d{6})\b""")
+
+    suspend fun fetchLatestVerificationCode(accessToken: String): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url("https://graph.microsoft.com/v1.0/me/messages?\$top=5&\$select=subject,bodyPreview,receivedDateTime")
+                .addHeader("Authorization", "Bearer $accessToken")
+                .addHeader("Accept", "application/json")
+                .build()
+            client.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return@withContext Result.failure(IllegalStateException("HTTP ${res.code}"))
+                val msgs = JSONObject(res.body?.string().orEmpty()).optJSONArray("value")
+                    ?: return@withContext Result.failure(IllegalStateException("No messages"))
+                for (i in 0 until msgs.length()) {
+                    val m = msgs.getJSONObject(i)
+                    val text = "${m.optString("subject")} ${m.optString("bodyPreview")}"
+                    val match = codeRegex.find(text)
+                    if (match != null && (text.contains("TikTok", true) || text.contains("code", true))) {
+                        return@withContext Result.success(match.groupValues[1])
+                    }
+                }
+                Result.failure(NoSuchElementException("Verification code not found"))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+}
+
+// --- IMPORT / EXPORT ---
+object ImportExportHelper {
+    private val emailRegex = Regex("""^[A-Za-z0-9._%+-]+@(hotmail|outlook|live)\.[A-Za-z]{2,}$""", RegexOption.IGNORE_CASE)
+
+    fun readLinesFromUri(resolver: ContentResolver, uri: Uri): Result<List<String>> = try {
+        val list = mutableListOf<String>()
+        resolver.openInputStream(uri)?.use { stream ->
+            BufferedReader(InputStreamReader(stream)).useLines { lines ->
+                lines.forEach { raw ->
+                    raw.split(",", ";").map { it.trim().removeSurrounding("\"") }.filter { it.isNotBlank() }.forEach(list::add)
+                }
+            }
+        } ?: return Result.failure(IllegalStateException("Cannot open file"))
+        if (list.isEmpty()) Result.failure(IllegalArgumentException("File is empty")) else Result.success(list.distinct())
+    } catch (e: Exception) { Result.failure(e) }
+
+    fun filterOutlookEmails(raw: List<String>): Pair<List<String>, Int> {
+        val valid = raw.filter { emailRegex.matches(it) }
+        return valid to (raw.size - valid.size)
+    }
+
+    fun exportAccounts(resolver: ContentResolver, uri: Uri, accounts: List<AccountEntity>, asCsv: Boolean): Result<Int> = try {
+        resolver.openOutputStream(uri)?.use { out ->
+            OutputStreamWriter(out).use { w ->
+                if (asCsv) {
+                    w.appendLine("Email,Code,Age,FirstName,LastName,Username,Status,CreatedAt")
+                    accounts.forEach { a ->
+                        w.appendLine("\"${a.email}\",\"${a.verificationCode.orEmpty()}\",${a.age},\"${a.firstName}\",\"${a.lastName}\",\"${a.username}\",${a.status},${a.createdAt}")
+                    }
+                } else {
+                    accounts.forEach { a ->
+                        w.appendLine("${a.email} | @${a.username} | ${a.firstName} ${a.lastName} | Age: ${a.age} | ${a.status}")
+                    }
+                }
+            }
+        } ?: return Result.failure(IllegalStateException("Cannot write file"))
+        Result.success(accounts.size)
+    } catch (e: Exception) { Result.failure(e) }
+}
+
+// --- STATE & VIEWMODEL ---
+data class WorkflowState(
+    val stepIndex: Int = 0,
+    val selectedEmail: String = "",
+    val verificationCode: String = "",
+    val isFetchingCode: Boolean = false,
+    val minAge: Int = 30,
+    val maxAge: Int = 40,
+    val selectedAge: Int = 34,
+    val firstName: String = "",
+    val lastName: String = "",
+    val firstNameId: Long? = null,
+    val lastNameId: Long? = null,
+    val username: String = "",
+    val message: String? = null,
+    val isError: Boolean = false
+)
+
+class MainViewModel(app: Application) : AndroidViewModel(app) {
+    private val db = AppDatabase.getInstance(app)
+    private val store = SecureCredentialStore(app)
+    private val verifier = EmailVerificationService()
+
+    val emails = db.emailDao().observeAll().stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+    val usernames = db.usernameDao().observeAll().stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+    val accounts = db.accountDao().observeAll().stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+    val logs = db.activityLogDao().observeRecent().stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    private val _workflow = MutableStateFlow(WorkflowState())
+    val workflow: StateFlow<WorkflowState> = _workflow.asStateFlow()
+
+    private suspend fun log(msg: String, isError: Boolean = false) {
+        db.activityLogDao().insert(ActivityLogEntity(message = msg, isError = isError))
+        _workflow.update { it.copy(message = msg, isError = isError) }
+    }
+
+    fun importEmails(uri: Uri) = viewModelScope.launch {
+        ImportExportHelper.readLinesFromUri(getApplication<Application>().contentResolver, uri).onSuccess { lines ->
+            val (valid, skipped) = ImportExportHelper.filterOutlookEmails(lines)
+            if (valid.isEmpty()) return@onSuccess log("No valid Hotmail/Outlook emails found.", true)
+            val added = db.emailDao().insertAll(valid.map { EmailEntity(address = it) }).count { it != -1L }
+            log("Imported $added emails ($skipped skipped).")
+        }.onFailure { log("Import failed: ${it.message}", true) }
+    }
+
+    fun importNames(uri: Uri, type: NameType) = viewModelScope.launch {
+        ImportExportHelper.readLinesFromUri(getApplication<Application>().contentResolver, uri).onSuccess { lines ->
+            val added = db.nameDao().insertAll(lines.map { NameEntity(value = it, type = type) }).count { it != -1L }
+            log("Imported $added ${type.name.lowercase()} names.")
+        }.onFailure { log("Name import failed: ${it.message}", true) }
+    }
+
+    fun importUsernames(uri: Uri) = viewModelScope.launch {
+        ImportExportHelper.readLinesFromUri(getApplication<Application>().contentResolver, uri).onSuccess { lines ->
+            val added = db.usernameDao().insertAll(lines.map { UsernameEntity(username = it.removePrefix("@")) }).count { it != -1L }
+            log("Imported $added usernames.")
+        }.onFailure { log("Username import failed: ${it.message}", true) }
+    }
+
+    fun pickNextEmail() = viewModelScope.launch {
+        val next = db.emailDao().getFirstByStatus(EmailStatus.AVAILABLE)
+        if (next == null) log("No available emails left.", true)
+        else { _workflow.update { it.copy(selectedEmail = next.address, verificationCode = "") }; log("Selected ${next.address}") }
+    }
+
+    fun saveOAuthToken(token: String) {
+        store.saveAccessToken(token.trim())
+        viewModelScope.launch { log("OAuth2 token saved securely.") }
+    }
+
+    fun fetchVerificationCode() = viewModelScope.launch {
+        val token = store.getAccessToken()
+        if (token.isNullOrBlank()) return@launch log("Save OAuth2 token first or enter code manually.", true)
+        _workflow.update { it.copy(isFetchingCode = true) }
+        verifier.fetchLatestVerificationCode(token).onSuccess { code ->
+            store.saveTempVerificationCode(code)
+            _workflow.update { it.copy(verificationCode = code, isFetchingCode = false) }
+            log("Code detected: $code")
+        }.onFailure { err ->
+            _workflow.update { it.copy(isFetchingCode = false) }
+            val email = _workflow.value.selectedEmail
+            if (email.isNotBlank()) db.emailDao().updateStatus(email, EmailStatus.FAILED, err.message)
+            log("Verification error: ${err.message}", true)
+        }
+    }
+
+    fun setManualCode(v: String) = _workflow.update { it.copy(verificationCode = v) }
+    fun generateRandomAge() = _workflow.update { it.copy(selectedAge = Random.nextInt(it.minAge, it.maxAge + 1)) }
+    fun setManualAge(age: Int) = _workflow.update { it.copy(selectedAge = age.coerceIn(18, 99)) }
+
+    fun pickLeastUsedNames() = viewModelScope.launch {
+        val f = db.nameDao().pickLeastUsed(NameType.FIRST)
+        val l = db.nameDao().pickLeastUsed(NameType.LAST)
+        if (f == null || l == null) return@launch log("Import first & last names first.", true)
+        _workflow.update { it.copy(firstName = f.value, lastName = l.value, firstNameId = f.id, lastNameId = l.id) }
+        log("Picked ${f.value} ${l.value}")
+    }
+
+    fun pickNextUsername() = viewModelScope.launch {
+        val u = db.usernameDao().pickAvailable()
+        if (u == null) log("No unused usernames left.", true)
+        else { _workflow.update { it.copy(username = u.username) }; log("Selected @${u.username}") }
+    }
+
+    fun setManualUsername(v: String) = _workflow.update { it.copy(username = v.removePrefix("@")) }
+    fun goToStep(step: Int) = _workflow.update { it.copy(stepIndex = step.coerceIn(0, 7)) }
+
+    fun saveAccountRecord() = viewModelScope.launch {
+        val s = _workflow.value
+        if (s.selectedEmail.isBlank() || s.username.isBlank()) return@launch log("Email & username required.", true)
+        try {
+            db.accountDao().insert(
+                AccountEntity(
+                    email = s.selectedEmail, verificationCode = s.verificationCode.ifBlank { null },
+                    age = s.selectedAge, firstName = s.firstName, lastName = s.lastName, username = s.username
+                )
+            )
+            db.emailDao().updateStatus(s.selectedEmail, EmailStatus.USED)
+            db.usernameDao().markUsed(s.username, true)
+            s.firstNameId?.let { db.nameDao().incrementUsage(it) }
+            s.lastNameId?.let { db.nameDao().incrementUsage(it) }
+            log("Saved @${s.username}")
+            resetSession()
+        } catch (e: Exception) {
+            log("Duplicate or save error: ${e.message}", true)
+        }
+    }
+
+    fun resetSession() {
+        store.clearSessionTokens()
+        _workflow.value = WorkflowState()
+        viewModelScope.launch { log("Session reset (emails & accounts preserved).") }
+    }
+
+    fun exportAccounts(uri: Uri, asCsv: Boolean) = viewModelScope.launch {
+        ImportExportHelper.exportAccounts(getApplication<Application>().contentResolver, uri, accounts.value, asCsv)
+            .onSuccess { log("Exported $it accounts.") }
+            .onFailure { log("Export failed: ${it.message}", true) }
+    }
+
+    fun deleteAccount(acc: AccountEntity) = viewModelScope.launch {
+        db.accountDao().delete(acc)
+        log("Deleted @${acc.username}")
+    }
+}
+
+// --- UI ---
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    primary = Color(0xFF8B5CF6),
+                    secondary = Color(0xFF06B6D4),
+                    tertiary = Color(0xFF3B82F6),
+                    background = Color(0xFF07070B),
+                    surface = Color(0xFF12131C),
+                    surfaceVariant = Color(0xFF1A1C2B)
+                )
+            ) {
+                val vm: MainViewModel = viewModel()
+                var tab by remember { mutableIntStateOf(0) }
+                Scaffold(
+                    bottomBar = {
+                        NavigationBar {
+                            NavigationBarItem(tab == 0, { tab = 0 }, { Icon(Icons.Default.Dashboard, null) }, label = { Text("Dashboard") })
+                            NavigationBarItem(tab == 1, { tab = 1 }, { Icon(Icons.Default.PlayArrow, null) }, label = { Text("Workflow") })
+                            NavigationBarItem(tab == 2, { tab = 2 }, { Icon(Icons.Default.Storage, null) }, label = { Text("Pools") })
+                            NavigationBarItem(tab == 3, { tab = 3 }, { Icon(Icons.Default.People, null) }, label = { Text("Accounts") })
+                        }
+                    }
+                ) { padding ->
+                    Crossfade(targetState = tab, modifier = Modifier.padding(padding), label = "tab") {
+                        when (it) {
+                            0 -> DashboardTab(vm)
+                            1 -> WorkflowTab(vm) {
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.tiktok.com/signup")))
+                            }
+                            2 -> PoolsTab(vm)
+                            else -> AccountsTab(vm)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DashboardTab(vm: MainViewModel) {
+    val emails by vm.emails.collectAsState()
+    val usernames by vm.usernames.collectAsState()
+    val accounts by vm.accounts.collectAsState()
+    val logs by vm.logs.collectAsState()
+    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("TikTok Account Manager", style = MaterialTheme.typography.headlineSmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Card(Modifier.weight(1f)) { Column(Modifier.padding(12.dp)) { Text("${emails.count { it.status == EmailStatus.AVAILABLE }}", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.secondary); Text("Emails", style = MaterialTheme.typography.labelSmall) } }
+            Card(Modifier.weight(1f)) { Column(Modifier.padding(12.dp)) { Text("${usernames.count { !it.isUsed }}", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.secondary); Text("Handles", style = MaterialTheme.typography.labelSmall) } }
+            Card(Modifier.weight(1f)) { Column(Modifier.padding(12.dp)) { Text("${accounts.size}", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.secondary); Text("Saved", style = MaterialTheme.typography.labelSmall) } }
+        }
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(logs) { Text(it.message, color = if (it.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodySmall) }
+        }
+    }
+}
+
+@Composable
+private fun WorkflowTab(vm: MainViewModel, onOpenTikTok: () -> Unit) {
+    val s by vm.workflow.collectAsState()
+    val titles = listOf("1. Email", "2. Verify", "3. Age", "4. Name", "5. Username", "6. Review", "7. TikTok", "8. Save")
+    Column(Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(titles[s.stepIndex], style = MaterialTheme.typography.headlineSmall)
+        LinearProgressIndicator(progress = { (s.stepIndex + 1) / 8f }, modifier = Modifier.fillMaxWidth())
+        s.message?.let { Text(it, color = if (s.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary) }
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                when (s.stepIndex) {
+                    0 -> { Text("Email: ${s.selectedEmail.ifBlank { "None" }}"); Button({ vm.pickNextEmail() }) { Text("Pick Email") } }
+                    1 -> {
+                        OutlinedTextField(s.verificationCode, { vm.setManualCode(it) }, label = { Text("6-Digit Code") })
+                        Button({ vm.fetchVerificationCode() }, enabled = !s.isFetchingCode) { Text(if (s.isFetchingCode) "Checking..." else "Fetch Inbox") }
+                    }
+                    2 -> {
+                        Text("Age: ${s.selectedAge} (30-40)")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button({ vm.generateRandomAge() }) { Text("Random") }
+                            OutlinedButton({ vm.setManualAge(s.selectedAge - 1) }) { Text("-1") }
+                            OutlinedButton({ vm.setManualAge(s.selectedAge + 1) }) { Text("+1") }
+                        }
+                    }
+                    3 -> { Text("${s.firstName} ${s.lastName}"); Button({ vm.pickLeastUsedNames() }) { Text("Pick Names") } }
+                    4 -> {
+                        OutlinedTextField(s.username, { vm.setManualUsername(it) }, label = { Text("Username") })
+                        Button({ vm.pickNextUsername() }) { Text("Pick Username") }
+                    }
+                    5 -> Text("${s.selectedEmail}\nCode: ${s.verificationCode}\nAge: ${s.selectedAge}\n${s.firstName} ${s.lastName}\n@${s.username}")
+                    6 -> Button(onOpenTikTok) { Text("Open Official TikTok Sign-Up") }
+                    7 -> Button({ vm.saveAccountRecord() }) { Text("Save Account & Reset") }
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            OutlinedButton({ vm.goToStep(s.stepIndex - 1) }, enabled = s.stepIndex > 0) { Text("Back") }
+            TextButton({ vm.resetSession() }) { Text("Reset") }
+            Button({ vm.goToStep(s.stepIndex + 1) }, enabled = s.stepIndex < 7) { Text("Next") }
+        }
+    }
+}
+
+@Composable
+private fun PoolsTab(vm: MainViewModel) {
+    var token by remember { mutableStateOf("") }
+    val emailPick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(vm::importEmails) }
+    val firstPick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let { u -> vm.importNames(u, NameType.FIRST) } }
+    val lastPick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let { u -> vm.importNames(u, NameType.LAST) } }
+    val userPick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(vm::importUsernames) }
+    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Button({ emailPick.launch(arrayOf("text/*")) }, Modifier.fillMaxWidth()) { Text("Import Emails (TXT/CSV)") }
+        Button({ firstPick.launch(arrayOf("text/*")) }, Modifier.fillMaxWidth()) { Text("Import First Names") }
+        Button({ lastPick.launch(arrayOf("text/*")) }, Modifier.fillMaxWidth()) { Text("Import Last Names") }
+        Button({ userPick.launch(arrayOf("text/*")) }, Modifier.fillMaxWidth()) { Text("Import Usernames") }
+        OutlinedTextField(token, { token = it }, label = { Text("Graph OAuth2 Token") }, modifier = Modifier.fillMaxWidth())
+        OutlinedButton({ vm.saveOAuthToken(token); token = "" }) { Text("Save Token") }
+    }
+}
+
+@Composable
+private fun AccountsTab(vm: MainViewModel) {
+    val accounts by vm.accounts.collectAsState()
+    var q by remember { mutableStateOf("") }
+    val list = accounts.filter { it.email.contains(q, true) || it.username.contains(q, true) }
+    val csvExp = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { it?.let { u -> vm.exportAccounts(u, true) } }
+    val txtExp = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { it?.let { u -> vm.exportAccounts(u, false) } }
+    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        OutlinedTextField(q, { q = it }, label = { Text("Search") }, modifier = Modifier.fillMaxWidth())
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button({ csvExp.launch("accounts.csv") }) { Text("Export CSV") }
+            OutlinedButton({ txtExp.launch("accounts.txt") }) { Text("Export TXT") }
+        }
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(list, key = { it.id }) { acc ->
+                Card(Modifier.fillMaxWidth()) {
+                    Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Column(Modifier.weight(1f)) {
+                            Text("@${acc.username}", style = MaterialTheme.typography.titleMedium)
+                            Text("${acc.email} • Age ${acc.age}", style = MaterialTheme.typography.bodySmall)
+                        }
+                        IconButton({ vm.deleteAccount(acc) }) { Icon(Icons.Default.Delete, null) }
+                    }
+                }
+            }
+        }
+    }
+}
